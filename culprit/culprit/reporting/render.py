@@ -414,7 +414,17 @@ def render_offline_report_email_html(
     template is deliberately "boring" to avoid that: one file, no
     cross-page links (nothing to link to - per-machine deep-dive pages are
     intentionally not included here; they stay fully browsable live at
-    /runs/{id}/machines/{vm}.html, untouched by this change), no script."""
+    /runs/{id}/machines/{vm}.html, untouched by this change), no script.
+
+    Added 2026-12-20, from real internal team feedback that per-machine
+    evidence felt "not available/accessible": a reader had no way to even
+    know that live drill-down page existed from the email alone - the
+    "no cross-page links" fix above over-corrected all the way to zero
+    pointer back to the evidence at all. The template now names the exact
+    in-app navigation path (run id + "Machines" + the machine's own name)
+    as plain text, not a clickable `<a href>` - satisfies the same
+    scanner-safety constraint (no link, no script) while actually telling
+    the reader where to look."""
     template = _env(tz_name).get_template("offline_report_email.html.j2")
     from datetime import datetime, timezone
 

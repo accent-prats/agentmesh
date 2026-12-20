@@ -59,7 +59,8 @@
   <tr><td style="padding:14px 28px 2px 28px;">
     <p style="margin:0; font-size:13px; color:#111827; font-weight:600;">
       {{ entry.cluster.size }} machine{{ 's' if entry.cluster.size != 1 else '' }} &mdash; {{ entry.result.title }}
-      {% if entry.recurrence_badge %}<span style="color:#dc2626; font-weight:400;">&nbsp;{{ entry.recurrence_badge }}</span>{% endif %}
+      {% if entry.recurrence_badge %}<span style="color:#dc2626; font-weight:400;">&nbsp;{{ entry.recurrence_badge }}</span>
+      {% elif entry.first_occurrence_note %}<span style="color:#2563eb; font-weight:400;">&nbsp;First time seen</span>{% endif %}
     </p>
     {% set date_range = cluster_date_ranges.get(entry.cluster.cluster_id) %}
     <p style="margin:2px 0 0 0; font-size:12px; color:#6b7280;">

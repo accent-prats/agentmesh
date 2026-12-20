@@ -281,6 +281,7 @@ def _load_fleet_report_core(session: Session, run_id: str):
                 result=result,
                 recurrence_badge=recurrence.badge,
                 consecutive_cycles=recurrence.consecutive_cycles,
+                first_occurrence_note=recurrence.first_occurrence_note,
             )
         )
 

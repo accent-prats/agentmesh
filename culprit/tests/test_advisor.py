@@ -35,6 +35,22 @@ def test_recurrence_first_time_seen():
     assert info.consecutive_cycles == 1
     assert info.is_repeat_offender is False
     assert info.badge is None
+    # Found live 2026-12-20, from real internal team feedback: a cluster
+    # with no badge used to read identically to a confirmed-recurring one -
+    # there was no way to tell "first time seen, might resolve on its own"
+    # apart from "we have no information either way". See
+    # RecurrenceInfo.first_occurrence_note's own docstring.
+    assert info.first_occurrence_note is not None
+    assert "First time seen" in info.first_occurrence_note
+
+
+def test_recurrence_streak_has_no_first_occurrence_note():
+    """The inverse of badge: a confirmed repeat offender must not also
+    show the first-time-seen note - exactly one of the two is ever set."""
+    history = [["key-a", "key-b"], ["key-a"], ["key-c"]]
+    info = compute_recurrence("key-a", history)
+    assert info.badge is not None
+    assert info.first_occurrence_note is None
 
 
 def test_recurrence_streak_counts_consecutive_prior_runs():

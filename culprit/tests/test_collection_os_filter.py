@@ -61,6 +61,27 @@ def test_guest_linux_skipped_for_windows_machines():
     assert guest_windows.calls == [windows_machine.vm_id]
 
 
+# ── Same-VM Run Command dedup (2026-12-20, proposal P4) ─────────────────────
+# Found live from real internal team feedback that guest evidence is "not
+# available/accessible most of the time": Azure VM Run Command allows only
+# one execution per VM at a time, and guest_linux.py/guest_windows.py's own
+# comment records this conflicting on effectively every machine a fleet
+# scan touches. discover_failed_machines already de-dupes vm_ids, but
+# collect_all is defended here too against the one concrete, provable way
+# it could race Run Command against itself on one VM: two entries sharing
+# a vm_id in its own `machines` argument.
+
+def test_a_duplicate_vm_id_is_collected_only_once():
+    machine = _machine("vm-linux", OSFamily.LINUX)
+    duplicate_entry = _machine("vm-linux", OSFamily.LINUX)  # same vm_id, a fresh MachineIdentity instance
+    guest_linux = RecordingCollector(source_name="guest_linux")
+    now = datetime.now(timezone.utc)
+
+    collect_all("run-1", [machine, duplicate_entry], {Source.GUEST_LINUX: guest_linux}, now, now)
+
+    assert guest_linux.calls == [machine.vm_id]
+
+
 def test_datadog_and_control_plane_run_regardless_of_os():
     for os_family in (OSFamily.LINUX, OSFamily.WINDOWS, OSFamily.UNKNOWN):
         machine = _machine(f"vm-{os_family.value}", os_family)

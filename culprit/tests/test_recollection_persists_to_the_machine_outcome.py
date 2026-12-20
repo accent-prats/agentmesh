@@ -63,7 +63,7 @@ class _RecollectOnceRCAAgent:
         self.calls = 0
         self.bundles_seen: list[EvidenceBundle] = []
 
-    def diagnose(self, cluster, representative, near_misses=None, retrieval_context=""):
+    def diagnose(self, cluster, representative, near_misses=None, retrieval_context="", members=None):
         self.calls += 1
         self.bundles_seen.append(representative)
         if self.calls == 1:

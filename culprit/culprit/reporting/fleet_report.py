@@ -26,6 +26,7 @@ def build_fleet_report(output: PipelineOutput, total_machines: int, bundles: lis
             result=d.result,
             recurrence_badge=d.recurrence.badge,
             consecutive_cycles=d.recurrence.consecutive_cycles,
+            first_occurrence_note=d.recurrence.first_occurrence_note,
         )
         for d in output.diagnosed
     ]

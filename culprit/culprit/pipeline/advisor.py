@@ -35,6 +35,24 @@ class RecurrenceInfo:
             return None
         return f"{self.consecutive_cycles}{_ordinal_suffix(self.consecutive_cycles)} cycle recurring"
 
+    @property
+    def first_occurrence_note(self) -> str | None:
+        """Added 2026-12-20, from real internal team feedback on an actual
+        sent RCA: a cluster with no recurrence badge reads, today, exactly
+        the same as one that's been confirmed recurring for weeks - there
+        is no visible difference between "this has never been seen before"
+        and "we don't yet know whether this is a one-off". One of the 3
+        machines in that real cluster turned out to resolve on its own with
+        a routine next-day retry - a fact the report gave the reader no way
+        to anticipate. `badge` already flags consecutive_cycles >= 2
+        correctly (per that same report's OTHER cluster, labeled "13th
+        cycle recurring", confirmed correct by the reviewing engineer) -
+        this is the honest inverse: explicit for cycle 1, rather than
+        silence."""
+        if self.is_repeat_offender:
+            return None
+        return "First time seen this cycle - may resolve on its own (e.g. a transient blip cleared by the next scheduled retry); confirm it persists into the next cycle before treating it as requiring action."
+
 
 REPEAT_THRESHOLD = 2
 

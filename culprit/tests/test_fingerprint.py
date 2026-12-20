@@ -16,7 +16,10 @@ def _machine(name: str, os_family=OSFamily.LINUX) -> MachineIdentity:
     )
 
 
-def _bundle(name: str, error_code: str, package: str | None = None, disk_low: bool = False) -> EvidenceBundle:
+def _bundle(
+    name: str, error_code: str, package: str | None = None, disk_low: bool = False,
+    extension_statuses: list[str] | None = None,
+) -> EvidenceBundle:
     machine = _machine(name)
     timeline = []
     if disk_low:
@@ -36,6 +39,7 @@ def _bundle(name: str, error_code: str, package: str | None = None, disk_low: bo
         outcome=PatchOutcome(status="Failed", error_code=error_code, packages_failed=[package] if package else []),
         timeline=timeline,
         collection_started_at=datetime.now(timezone.utc),
+        patch_extension_status=[{"status": s} for s in (extension_statuses or [])],
     )
 
 
@@ -100,3 +104,43 @@ def test_representative_and_cluster_key_present():
     clusters = cluster_run("run-1", bundles)
     assert clusters[0].representative_vm_id == bundles[0].machine.vm_id
     assert len(clusters[0].cluster_key) == 16
+
+
+# ── extension_state (2026-12-20 fix - see fingerprint.py::_extension_state) ──
+# Found live from real internal team feedback on a real sent RCA: 3 machines
+# that failed for 3 unrelated reasons (one transient, one a VM-agent/
+# extension issue, one a specific-KB issue) were all lumped into one cluster
+# under a generic "repository unreachable" finding. extension_state always
+# returned "unknown" - it read an AZURE_CONTROL_PLANE event kind no
+# collector has ever emitted, instead of the real guest-collected extension
+# findings on EvidenceBundle.patch_extension_status - so it contributed zero
+# discriminating power, in exactly the dimension that should have separated
+# the agent/extension-issue machine from the other two.
+
+def test_extension_state_defaults_to_unknown_with_no_extension_findings():
+    bundle = _bundle("vm-1", "PackageManagerFailure")
+    fp = build_fingerprint(bundle)
+    assert fp.extension_state == "unknown"
+
+
+def test_extension_state_reflects_the_worst_guest_reported_status():
+    assert build_fingerprint(_bundle("vm-1", "PackageManagerFailure", extension_statuses=["success"])).extension_state == "success"
+    assert build_fingerprint(_bundle("vm-1", "PackageManagerFailure", extension_statuses=["success", "warning"])).extension_state == "warning"
+    assert build_fingerprint(_bundle("vm-1", "PackageManagerFailure", extension_statuses=["warning", "error"])).extension_state == "error"
+    assert build_fingerprint(_bundle("vm-1", "PackageManagerFailure", extension_statuses=["transitioning"])).extension_state == "transitioning"
+
+
+def test_two_machines_with_the_same_error_code_now_separate_when_extension_state_differs():
+    """The exact real-world scenario the fix was found from: two machines
+    sharing a generic control-plane error code/target must no longer be
+    merged into one cluster once one of them has a genuine, guest-reported
+    extension error and the other doesn't - before this fix, both
+    fingerprinted identically (extension_state was always "unknown" for
+    both), incorrectly collapsing them into one finding."""
+    bundles = [
+        _bundle("vm-1", "0x8024401c", "some-package"),
+        _bundle("vm-2", "0x8024401c", "some-package", extension_statuses=["error"]),
+    ]
+    clusters = cluster_run("run-1", bundles)
+    assert len(clusters) == 2
+    assert {c.size for c in clusters} == {1, 1}

@@ -16,6 +16,11 @@ class ClusterReportEntry(BaseModel):
     result: RCAResult
     recurrence_badge: str | None = None
     consecutive_cycles: int = 1
+    # Added 2026-12-20 - see pipeline/advisor.py::RecurrenceInfo.first_occurrence_note
+    # for why this exists: the honest inverse of recurrence_badge, so a
+    # reader can tell "first time seen, might resolve on its own" apart
+    # from "no information either way" instead of both looking identical.
+    first_occurrence_note: str | None = None
 
 
 class MachineRow(BaseModel):
