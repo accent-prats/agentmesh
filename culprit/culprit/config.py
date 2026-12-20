@@ -28,6 +28,16 @@ class Settings:
         s.strip() for s in os.environ.get("CULPRIT_SUBSCRIPTION_IDS", "").split(",") if s.strip()
     )
     rca_model: str = os.environ.get("CULPRIT_RCA_MODEL", "claude-opus-5")
+    # Deliberately MAIL_RECIPIENT_LIST, not CULPRIT_-prefixed - matches the
+    # app setting name already in use on the serverless deployment
+    # (patchrca-fa) before this field existed; renaming it here would have
+    # orphaned that already-configured value. Unlike subscription_ids
+    # above, this one wins over whatever's saved in the database whenever
+    # it's set (not just a first-read seed) - see
+    # db/repository.py::load_tcx_mailer_settings's own docstring for why.
+    mail_recipient_list: tuple[str, ...] = tuple(
+        s.strip() for s in os.environ.get("MAIL_RECIPIENT_LIST", "").split(",") if s.strip()
+    )
     teams_webhook_url: str = os.environ.get("CULPRIT_TEAMS_WEBHOOK_URL", "")
     slack_webhook_url: str = os.environ.get("CULPRIT_SLACK_WEBHOOK_URL", "")
     # Only consulted by the scheduler/event-driven notify path (scheduler/cron.py)

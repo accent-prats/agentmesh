@@ -1456,13 +1456,27 @@ def load_tcx_mailer_settings(session: Session):
     """Returns a fully decrypted `TcxMailerSettingsInput` (password in plain
     text, in memory only) - used by the settings screen's 'Test connection'
     button and by the send path when the tcx_mailer method is active, never
-    persisted or logged."""
+    persisted or logged.
+
+    `default_recipients` specifically is driven by the `MAIL_RECIPIENT_LIST`
+    env var (culprit/config.py) whenever it's set - deliberately NOT the
+    same "env var seeds only the very first read, DB wins forever after"
+    convention load_azure_settings uses for subscription_ids. Found live
+    2026-12-20: a deployment with no reachable Settings UI (the serverless
+    Function App) needed the recipient list to be the thing an operator
+    edits via a redeploy-friendly app setting on an ongoing basis, not a
+    one-time bootstrap value a single PUT call then permanently shadows -
+    tenant/username/password are unaffected and still come from the
+    database exactly as before (that part of a one-time PUT still stands;
+    only the recipient list itself no longer needs repeating)."""
+    from culprit.config import settings as env_settings
     from culprit.models.settings import TcxMailerSettingsInput
     from culprit.security.crypto import decrypt
 
     record = session.get(SettingsRecord, "email_tcx_mailer")
+    env_recipients = list(env_settings.mail_recipient_list)
     if record is None:
-        return TcxMailerSettingsInput()
+        return TcxMailerSettingsInput(default_recipients=env_recipients)
     d = record.data_json
     return TcxMailerSettingsInput(
         tenant=d.get("tenant", ""),
@@ -1472,7 +1486,7 @@ def load_tcx_mailer_settings(session: Session):
         token_url=d.get("token_url", ""),
         api_url=d.get("api_url", ""),
         from_app=d.get("from_app", ""),
-        default_recipients=d.get("default_recipients", []),
+        default_recipients=env_recipients or d.get("default_recipients", []),
     )
 
 

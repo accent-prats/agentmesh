@@ -180,6 +180,104 @@ def test_tcx_mailer_settings_rejects_a_malformed_recipient(client):
     assert resp.status_code == 422
 
 
+# ── MAIL_RECIPIENT_LIST env-var override (2026-12-20) ───────────────────────
+# Found live: the serverless deployment (no reachable Settings UI) wanted
+# the recipient list to be a redeploy-friendly app setting it can keep
+# editing, not a one-time value a single PUT call then shadows forever.
+# Deliberately NOT the same "env var seeds only the very first read, DB
+# wins forever after" convention load_azure_settings uses for
+# subscription_ids - MAIL_RECIPIENT_LIST wins whenever it's set, full stop.
+# tenant/username/password are a separate, one-time credential concern and
+# still come from the database exactly as before.
+
+def _with_mail_recipient_list_env(monkeypatch, *recipients):
+    import dataclasses
+
+    import culprit.config as config_module
+
+    monkeypatch.setattr(config_module, "settings", dataclasses.replace(config_module.settings, mail_recipient_list=tuple(recipients)))
+
+
+def test_load_tcx_mailer_settings_falls_back_to_the_env_var_when_unconfigured(monkeypatch):
+    from culprit.db import repository
+
+    _with_mail_recipient_list_env(monkeypatch, "ops@example.com", "oncall@example.com")
+    engine = make_engine("sqlite:///:memory:")
+    factory = make_session_factory(engine)
+    with factory() as session:
+        cfg = repository.load_tcx_mailer_settings(session)
+
+    assert cfg.default_recipients == ["ops@example.com", "oncall@example.com"]
+
+
+def test_load_tcx_mailer_settings_env_var_overrides_a_saved_recipient_list_too(monkeypatch):
+    """The whole point of this feature: an operator who already has
+    tenant/username/password saved from an earlier PUT no longer has to
+    repeat that PUT just to change who gets the email - the env var wins
+    over whatever recipient list happens to be saved in the database."""
+    from culprit.db import repository
+    from culprit.models.settings import TcxMailerSettingsInput
+
+    _with_mail_recipient_list_env(monkeypatch, "env-recipient@example.com")
+    engine = make_engine("sqlite:///:memory:")
+    factory = make_session_factory(engine)
+    with factory() as session:
+        repository.save_tcx_mailer_settings(
+            session, TcxMailerSettingsInput(tenant="acme-prod", username="svc", default_recipients=["stale-db-recipient@example.com"])
+        )
+        cfg = repository.load_tcx_mailer_settings(session)
+
+    assert cfg.default_recipients == ["env-recipient@example.com"]
+    # tenant/username are a separate, one-time credential concern - still
+    # read from the database, unaffected by the env var.
+    assert cfg.tenant == "acme-prod"
+    assert cfg.username == "svc"
+
+
+def test_load_tcx_mailer_settings_uses_the_saved_list_when_the_env_var_is_not_set(monkeypatch):
+    """No regression for a deployment that still manages recipients the
+    old way (via PUT, no MAIL_RECIPIENT_LIST set at all)."""
+    from culprit.db import repository
+    from culprit.models.settings import TcxMailerSettingsInput
+
+    _with_mail_recipient_list_env(monkeypatch)  # empty - nothing set
+    engine = make_engine("sqlite:///:memory:")
+    factory = make_session_factory(engine)
+    with factory() as session:
+        repository.save_tcx_mailer_settings(
+            session, TcxMailerSettingsInput(tenant="acme-prod", username="svc", default_recipients=["real@example.com"])
+        )
+        cfg = repository.load_tcx_mailer_settings(session)
+
+    assert cfg.default_recipients == ["real@example.com"]
+
+
+def test_send_report_on_completion_uses_the_env_var_recipients_even_though_a_different_list_was_saved(client, seeded_run_id, fake_vendor, monkeypatch):
+    """End-to-end proof, not just the repository function in isolation:
+    tenant/username/password still come from an earlier PUT (realistic -
+    those aren't sourced from env), but the recipients actually used for
+    the real send come from MAIL_RECIPIENT_LIST, not the stale PUT'd list."""
+    client.put("/settings/email/tcx-mailer", json={
+        "tenant": "acme-prod", "username": "svc", "password": "p",
+        "default_recipients": ["stale-db-recipient@example.com"],
+    })
+    _with_mail_recipient_list_env(monkeypatch, "env-recipient@example.com")
+
+    from culprit.api.deps import get_session_factory
+    from culprit.db import repository
+    from culprit.models.patch_run import TriggerMode
+    from culprit.notifications.auto_report_email import send_report_on_completion
+
+    session_factory = get_session_factory()
+    with session_factory() as session:
+        report = repository.load_fleet_report(session, seeded_run_id)
+
+    send_report_on_completion(session_factory, report, TriggerMode.SCHEDULED)
+
+    assert len(fake_vendor.send_calls) == 1
+    assert fake_vendor.send_calls[0]["to"] == ["env-recipient@example.com"]
+
+
 # ── Credential test (POST /settings/email/tcx-mailer/test) ─────────────────
 
 def test_tcx_mailer_test_connection_success(client, fake_vendor):
