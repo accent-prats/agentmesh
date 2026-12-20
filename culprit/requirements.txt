@@ -17,6 +17,12 @@ azure-mgmt-monitor>=6.0
 azure-mgmt-compute>=31.0
 azure-monitor-query>=1.3
 
+# Blob storage persistence for the Postgres-free serverless deployment
+# (culprit/serverless/blob_store.py, blob_repository.py, blob_settings.py -
+# branch serverless-without-db). Not used by the Docker/Compose deployment
+# or the original (Postgres-backed) serverless branch.
+azure-storage-blob>=12.19
+
 # Datadog collector (culprit/collectors/datadog_collector.py)
 datadog-api-client>=2.23
 
@@ -25,15 +31,11 @@ datadog-api-client>=2.23
 # build installs from this file, not pyproject.toml's own optional-dependencies.
 msal>=1.28,<2
 
-# Real (non-SQLite) persistence for the serverless deployment
-# (culprit/serverless/, CULPRIT_DATABASE_URL=postgresql+psycopg://...) - the
-# default Docker Compose deployment never needed a Postgres driver at all
-# (config.py's own CULPRIT_DATABASE_URL default is sqlite:///culprit.db), so
-# this was never added here. Found live 2026-11-22 via a real deployment's
-# own Application Insights trace: discover_run_activity's create_engine()
-# call raised ModuleNotFoundError: No module named 'psycopg' the moment a
-# real CULPRIT_DATABASE_URL was set, immediately after the Dockerfile's
-# import-path fix (ea35098b/1306cfd2) and a URL-encoding fix both landed -
-# this was the next, separate real gap behind those two. [binary] avoids
-# needing libpq-dev / a C compiler in the container at build time.
-psycopg[binary]>=3.1
+# psycopg[binary] (Postgres driver) deliberately REMOVED here 2026-12-20,
+# branch serverless-without-db - it existed only for the serverless
+# deployment's CULPRIT_DATABASE_URL=postgresql+psycopg://... (see this
+# repo's git history for the original comment/rationale), which no longer
+# exists on this branch (azure-storage-blob above replaces it). The
+# Docker/Compose deployment never needed it either (config.py's own
+# CULPRIT_DATABASE_URL default is sqlite:///culprit.db) - unaffected by
+# this removal.

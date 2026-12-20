@@ -54,6 +54,14 @@ class Settings:
     # and main.py's lifespan handler.
     scheduler_enabled: bool = os.environ.get("CULPRIT_SCHEDULER_ENABLED", "false").lower() == "true"
     scheduled_cron: str = os.environ.get("CULPRIT_SCHEDULED_CRON", "0 4 * * *")
+    # Only read by culprit/serverless/blob_settings.py::load_schedule_settings
+    # (the Postgres-free serverless deployment) - the Docker/Compose
+    # deployment's scheduled run always uses ScheduleSettingsInput's own
+    # defaults (window_hours=192, scope_name="scheduled") here too, same
+    # as before these two env vars existed, unless it separately saves a
+    # different value via its own Settings screen.
+    scheduled_window_hours: int = int(os.environ.get("CULPRIT_SCHEDULE_WINDOW_HOURS", "192"))
+    scheduled_scope_name: str = os.environ.get("CULPRIT_SCHEDULE_SCOPE_NAME", "scheduled")
     preflight_interval_minutes: int = int(os.environ.get("CULPRIT_PREFLIGHT_INTERVAL_MINUTES", "60"))
     promotion_precision_threshold: float = float(os.environ.get("CULPRIT_PROMOTION_THRESHOLD", "0.95"))
     promotion_min_sample: int = int(os.environ.get("CULPRIT_PROMOTION_MIN_SAMPLE", "50"))
@@ -126,6 +134,43 @@ class Settings:
     # POST /remediation/.../execute route itself (404s, not just hides the
     # button, when this is off - same demo_enabled precedent above).
     remediation_enabled: bool = _env_flag("CULPRIT_REMEDIATION_ENABLED", "false")
+
+    # ── serverless-without-db: every setting below is read ONLY by
+    # culprit/serverless/blob_settings.py, for the Postgres-free serverless
+    # deployment (management's 2026-12-20 ask: "all config should be
+    # coming/supplied as function app env variables", no Settings UI/DB at
+    # all for that deployment). The Docker/Compose deployment keeps using
+    # its existing Settings screens + SettingsRecord table unchanged -
+    # these fields simply sit unused there, same zero-behavior-change
+    # default pattern as every other field in this file.
+    azure_tenant_id: str = os.environ.get("CULPRIT_AZURE_TENANT_ID", "")
+    azure_client_id: str = os.environ.get("CULPRIT_AZURE_CLIENT_ID", "")
+    azure_client_secret: str = os.environ.get("CULPRIT_AZURE_CLIENT_SECRET", "")
+    datadog_site: str = os.environ.get("CULPRIT_DATADOG_SITE", "datadoghq.com")
+    datadog_api_key: str = os.environ.get("CULPRIT_DATADOG_API_KEY", "")
+    datadog_app_key: str = os.environ.get("CULPRIT_DATADOG_APP_KEY", "")
+    datadog_personal_access_token: str = os.environ.get("CULPRIT_DATADOG_PAT", "")
+    tcx_mailer_tenant: str = os.environ.get("CULPRIT_TCX_MAILER_TENANT", "")
+    tcx_mailer_username: str = os.environ.get("CULPRIT_TCX_MAILER_USERNAME", "")
+    tcx_mailer_password: str = os.environ.get("CULPRIT_TCX_MAILER_PASSWORD", "")
+    tcx_mailer_from_name: str = os.environ.get("CULPRIT_TCX_MAILER_FROM_NAME", "PatchInsight")
+    tcx_mailer_token_url: str = os.environ.get("CULPRIT_TCX_MAILER_TOKEN_URL", "")
+    tcx_mailer_api_url: str = os.environ.get("CULPRIT_TCX_MAILER_API_URL", "")
+    tcx_mailer_from_app: str = os.environ.get("CULPRIT_TCX_MAILER_FROM_APP", "")
+    display_timezone: str = os.environ.get("CULPRIT_DISPLAY_TIMEZONE", "UTC")
+    # Which Azure Storage account holds this deployment's run/job artifacts
+    # (runs, clusters, RCA results, machine outcomes, the recurrence index,
+    # preflight findings, and each run's report.zip) - see
+    # culprit/serverless/blob_store.py. A connection string is simplest for
+    # local/Azurite testing; production should prefer
+    # CULPRIT_BLOB_ACCOUNT_URL (managed-identity auth, no secret at rest in
+    # app settings) - blob_store.py tries the connection string first only
+    # because it's also what local.settings.json.example already uses for
+    # AzureWebJobsStorage, so one value can cover both during local dev.
+    blob_storage_connection_string: str = os.environ.get("CULPRIT_BLOB_STORAGE_CONNECTION_STRING", "")
+    blob_account_url: str = os.environ.get("CULPRIT_BLOB_ACCOUNT_URL", "")
+    blob_runs_container: str = os.environ.get("CULPRIT_BLOB_RUNS_CONTAINER", "culprit-runs")
+    blob_sas_expiry_days: int = int(os.environ.get("CULPRIT_BLOB_SAS_EXPIRY_DAYS", "30"))
 
 
 settings = Settings()

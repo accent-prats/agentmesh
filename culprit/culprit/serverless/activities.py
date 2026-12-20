@@ -64,19 +64,15 @@ def discover_run_activity(input_: dict) -> dict:
     for the scheduled/event-driven triggers (NoSubscriptionConfigured
     was always caught and logged there, never allowed to crash the
     caller)."""
-    from culprit.api import deps
-    from culprit.db import repository
     from culprit.models.patch_run import PatchRun, TriggerMode
     from culprit.pipeline.discovery import count_total_machines, discover_failed_machines
+    from culprit.serverless import blob_settings
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        azure_cfg = repository.load_azure_settings(session)
+    azure_cfg = blob_settings.load_azure_settings()
     if not azure_cfg.subscription_ids:
         return {"skip": "no_subscription_configured"}
 
-    with session_factory() as session:
-        _collectors, azure_cfg, credential = deps.build_live_collectors(session)
+    _collectors, azure_cfg, credential = blob_settings.build_live_collectors_env()
 
     window_end = datetime.now(timezone.utc)
     window_start = window_end - timedelta(hours=input_["window_hours"])
@@ -110,16 +106,14 @@ def collect_machine_activity(input_: dict) -> dict:
     replaces `collection.py::collect_all`'s in-process ThreadPoolExecutor
     with Durable Functions' own fan-out, calling the exact same
     `collect_one_machine` the thread-pool path calls."""
-    from culprit.api import deps
     from culprit.pipeline.collection import collect_one_machine
+    from culprit.serverless import blob_settings
 
     machine = machine_from_dict(input_["machine"])
     window_start = datetime.fromisoformat(input_["window_start"])
     window_end = datetime.fromisoformat(input_["window_end"])
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        collectors, _azure_cfg, _credential = deps.build_live_collectors(session)
+    collectors, _azure_cfg, _credential = blob_settings.build_live_collectors_env()
 
     bundle = collect_one_machine(input_["run_id"], machine, collectors, window_start, window_end)
     return bundle_to_dict(bundle)
@@ -132,22 +126,19 @@ def cluster_and_checkpoint_activity(input_: dict) -> dict:
     run's own stage to CLUSTERED, then load repeat-offender history -
     exactly the same persisted checkpoints the Docker deployment leaves,
     so a crash here is recoverable the same way."""
-    from culprit.api import deps
-    from culprit.db import repository
     from culprit.db.models import RunStage
     from culprit.pipeline.fingerprint import cluster_run
+    from culprit.serverless import blob_repository
 
     run = patch_run_from_dict(input_["run"])
     bundles = [bundle_from_dict(b) for b in input_["bundles"]]
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        repository.save_run(session, run, stage=RunStage.STARTED)
-        clusters = cluster_run(run.run_id, bundles)
-        for cluster in clusters:
-            repository.save_cluster(session, cluster)
-        repository.update_run_stage(session, run.run_id, RunStage.CLUSTERED)
-        history = repository.historical_cluster_keys(session, run.run_id)
+    blob_repository.save_run(run, stage=RunStage.STARTED)
+    clusters = cluster_run(run.run_id, bundles)
+    for cluster in clusters:
+        blob_repository.save_cluster(cluster)
+    blob_repository.update_run_stage(run.run_id, RunStage.CLUSTERED)
+    history = blob_repository.historical_cluster_keys(run.run_id)
 
     return {"clusters": [cluster_to_dict(c) for c in clusters], "history": history}
 
@@ -228,17 +219,15 @@ def recollect_activity(input_: dict) -> dict:
     serializable, and `build_live_collectors` is cheap/stateless enough
     that rebuilding it per activity call is the correct Durable Functions
     pattern, not a shortcut)."""
-    from culprit.api import deps
     from culprit.pipeline.collection import recollect_targeted
     from culprit.pipeline.normalize import merge_recollection
+    from culprit.serverless import blob_settings
 
     representative = bundle_from_dict(input_["representative_bundle"])
     window_start = datetime.fromisoformat(input_["window_start"])
     window_end = datetime.fromisoformat(input_["window_end"])
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        collectors, _azure_cfg, _credential = deps.build_live_collectors(session)
+    collectors, _azure_cfg, _credential = blob_settings.build_live_collectors_env()
 
     new_results = recollect_targeted(
         input_["run_id"], representative.machine, input_["missing_evidence"], collectors, window_start, window_end,
@@ -255,9 +244,8 @@ def advise_and_persist_activity(input_: dict) -> dict:
     (recurrence + automation-safety), then persist the RCAResult and
     every member machine's outcome - the same two `repository` calls the
     Docker deployment makes, in the same order, inside one DB session."""
-    from culprit.api import deps
-    from culprit.db import repository
     from culprit.pipeline.advisor import advise
+    from culprit.serverless import blob_repository
 
     cluster = cluster_from_dict(input_["cluster"])
     result = rca_result_from_dict(input_["result"])
@@ -265,10 +253,8 @@ def advise_and_persist_activity(input_: dict) -> dict:
 
     result, recurrence = advise(result, cluster.cluster_key, input_["history"])
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        repository.save_rca_result(session, result, consecutive_cycles=recurrence.consecutive_cycles)
-        repository.save_machine_outcomes(session, input_["run_id"], cluster.cluster_key, member_bundles)
+    blob_repository.save_rca_result(cluster.run_id, result, consecutive_cycles=recurrence.consecutive_cycles)
+    blob_repository.save_machine_outcomes(input_["run_id"], cluster.cluster_key, member_bundles)
 
     return {
         "cluster_id": cluster.cluster_id,
@@ -285,37 +271,32 @@ def finalize_run_activity(input_: dict) -> dict:
     Installation Report - same try/except-and-log-only discipline as the
     original (a failure here must never fail a run whose actual RCA
     already completed and persisted successfully)."""
-    from culprit.api import deps
-    from culprit.db import repository
     from culprit.db.models import RunStage
     from culprit.pipeline.discovery import discover_all_patch_outcomes_with_identity
     from culprit.pipeline.installation_report import build_installation_report
+    from culprit.serverless import blob_repository, blob_settings
 
     run = patch_run_from_dict(input_["run"])
     bundles = [bundle_from_dict(b) for b in input_["bundles"]]
     window_start = datetime.fromisoformat(input_["window_start"])
     window_end = datetime.fromisoformat(input_["window_end"])
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        repository.update_run_stage(
-            session, run.run_id, RunStage.COMPLETE,
-            ended_at=datetime.now(timezone.utc), failed_machines=len(bundles),
-        )
-        fleet_report = repository.load_fleet_report(session, run.run_id)
+    blob_repository.update_run_stage(
+        run.run_id, RunStage.COMPLETE,
+        ended_at=datetime.now(timezone.utc), failed_machines=len(bundles),
+    )
+    fleet_report = blob_repository.load_fleet_report(run.run_id)
 
     try:
-        with session_factory() as session:
-            _collectors, azure_cfg, credential = deps.build_live_collectors(session)
+        _collectors, azure_cfg, credential = blob_settings.build_live_collectors_env()
         all_outcomes = discover_all_patch_outcomes_with_identity(
             credential, azure_cfg.subscription_ids, window_start, window_end,
         )
         excluded_count = max(0, input_["total_machines"] - len(all_outcomes))
         installation_report = build_installation_report(run, bundles, fleet_report, all_outcomes, excluded_count)
-        with session_factory() as session:
-            repository.save_installation_report(
-                session, run.run_id, installation_report.rows, installation_report.excluded_count,
-            )
+        blob_repository.save_installation_report(
+            run.run_id, installation_report.rows, installation_report.excluded_count,
+        )
     except Exception:  # noqa: BLE001 - must not fail a run whose RCA already completed successfully
         log.exception("Failed to build the Patch Installation Report for run %s", run.run_id)
 
@@ -332,17 +313,14 @@ def notify_activity(input_: dict) -> dict:
     is already fully best-effort/non-raising internally; this try/except
     is belt-and-braces, matching the original's own double-layer
     convention."""
-    from culprit.api import deps
-    from culprit.db import repository
     from culprit.models.patch_run import TriggerMode
-    from culprit.notifications.auto_report_email import send_report_on_completion
+    from culprit.serverless import blob_repository
+    from culprit.serverless.notify import send_report_on_completion_env
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        fleet_report = repository.load_fleet_report(session, input_["run_id"])
+    fleet_report = blob_repository.load_fleet_report(input_["run_id"])
 
     try:
-        send_report_on_completion(session_factory, fleet_report, TriggerMode(input_["trigger_mode"]))
+        send_report_on_completion_env(fleet_report, TriggerMode(input_["trigger_mode"]))
     except Exception:  # noqa: BLE001 - must not fail a run that already completed successfully
         log.exception("Failed to auto-send the report email for run %s", input_["run_id"])
 
@@ -365,23 +343,18 @@ def run_pre_flight_scan(input_: dict) -> dict:
     against the installed `azure-functions-durable` package, not assumed),
     so a function meant to be called directly in-process must stay
     undecorated."""
-    from culprit.api import deps
-    from culprit.db import repository
     from culprit.pipeline.discovery import discover_all_machines
     from culprit.pipeline.preflight import run_preflight_scan
+    from culprit.serverless import blob_repository, blob_settings
 
-    session_factory = deps.get_session_factory()
-    with session_factory() as session:
-        azure_cfg = repository.load_azure_settings(session)
+    azure_cfg = blob_settings.load_azure_settings()
     if not azure_cfg.subscription_ids:
         return {"skip": "no_subscription_configured"}
 
-    with session_factory() as session:
-        collectors, azure_cfg, credential = deps.build_live_collectors(session)
+    collectors, azure_cfg, credential = blob_settings.build_live_collectors_env()
     machines = discover_all_machines(credential, azure_cfg.subscription_ids)
     findings = run_preflight_scan(collectors, machines)
 
-    with session_factory() as session:
-        repository.save_preflight_findings(session, findings)
+    blob_repository.save_preflight_findings(findings)
 
     return {"flagged": len(findings), "total": len(machines)}

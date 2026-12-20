@@ -1,14 +1,15 @@
 // Culprit serverless architecture - target infrastructure (proposal,
-// 2026-11-10). Deploys the managed-services-only, no-VM stack the
-// proposal describes: a Durable Functions app (the scheduled/event-
-// driven/ad-hoc pipeline), its required Storage Account (Task Hub +
-// Functions runtime storage), Application Insights, a Key Vault for
-// secrets, a user-assigned Managed Identity, and Azure Database for
-// PostgreSQL - Flexible Server for persistence. The optional Console
-// (Container Apps) is deliberately NOT included here - per management's
-// "mostly scheduled, unattended" requirement, it's a later, lower-
-// priority phase (see the proposal doc's Phase 3), not part of the
-// core deliverable this template provisions.
+// 2026-11-10; Postgres removed 2026-12-20, branch serverless-without-db).
+// Deploys the managed-services-only, no-VM stack: a Durable Functions app
+// (the scheduled/event-driven/ad-hoc pipeline), its required Storage
+// Account (Task Hub + Functions runtime storage, AND this deployment's
+// run/job artifacts - see culprit/serverless/blob_repository.py),
+// Application Insights, a Key Vault for secrets, and a user-assigned
+// Managed Identity. There is no database at all - management's 2026-12-20
+// ask was to remove Postgres (maintenance/expertise cost) in favor of
+// blob storage, and to drop the Console/dashboard entirely rather than
+// build one for this deployment (it never had one - the proposal's own
+// Phase 3 Console was already out of scope before this change).
 //
 // NOT YET DEPLOYED OR VALIDATED - no `az`/Bicep CLI was available in
 // this session to run `az bicep build` or `az deployment group
@@ -21,13 +22,6 @@ param namePrefix string
 
 @description('Azure region for every resource')
 param location string = resourceGroup().location
-
-@description('PostgreSQL administrator login')
-param postgresAdminLogin string
-
-@secure()
-@description('PostgreSQL administrator password')
-param postgresAdminPassword string
 
 @description('Anthropic API key, stored in Key Vault - set it there after deployment if you prefer not to pass it here')
 @secure()
@@ -51,7 +45,6 @@ var storageAccountName = toLower(replace('${namePrefix}sa', '-', ''))
 var functionAppName = '${namePrefix}-pipeline'
 var appInsightsName = '${namePrefix}-insights'
 var keyVaultName = '${namePrefix}-kv'
-var postgresServerName = '${namePrefix}-pg'
 var planName = '${namePrefix}-plan'
 var identityName = '${namePrefix}-identity'
 var registryName = toLower(replace('${namePrefix}acr', '-', ''))
@@ -71,6 +64,24 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-01-01' = {
   properties: {
     minimumTlsVersion: 'TLS1_2'
     allowBlobPublicAccess: false
+  }
+}
+
+// Storage Blob Data Contributor - lets the Function App's managed
+// identity read/write this deployment's run/job artifacts (runs,
+// clusters, RCA results, machine outcomes, the recurrence index, each
+// run's report.zip - see culprit/serverless/blob_repository.py and
+// blob_store.py) without an account key ever sitting in app settings.
+// SAS link generation for the report.zip (blob_store.py::
+// generate_sas_url) additionally needs a user-delegation key, which this
+// role is sufficient to request.
+resource storageBlobDataContributorRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(storage.id, identity.id, 'StorageBlobDataContributor')
+  scope: storage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
   }
 }
 
@@ -154,14 +165,6 @@ resource anthropicSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!e
   }
 }
 
-resource databaseUrlSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
-  parent: keyVault
-  name: 'culprit-database-url'
-  properties: {
-    value: 'postgresql+psycopg://${postgresAdminLogin}:${postgresAdminPassword}@${postgres.properties.fullyQualifiedDomainName}/culprit'
-  }
-}
-
 // Found while preparing the manual (no-Bicep) deployment proposal
 // (2026-11-13): an earlier version of this template never set
 // CULPRIT_ENCRYPTION_KEY at all, silently leaving a real deployment on
@@ -185,50 +188,6 @@ resource portalJwtSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = 
   name: 'portal-jwt-secret'
   properties: {
     value: portalJwtSecret
-  }
-}
-
-resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-06-01-preview' = {
-  name: postgresServerName
-  location: location
-  sku: {
-    // Burstable - the cheapest tier that still auto-scales; an episodic,
-    // scheduled workload is exactly the Burstable use case Azure
-    // documents this SKU family for.
-    name: 'Standard_B1ms'
-    tier: 'Burstable'
-  }
-  properties: {
-    version: '16'
-    administratorLogin: postgresAdminLogin
-    administratorLoginPassword: postgresAdminPassword
-    storage: {
-      storageSizeGB: 32
-    }
-    backup: {
-      backupRetentionDays: 7
-    }
-  }
-}
-
-resource postgresDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2023-06-01-preview' = {
-  parent: postgres
-  name: 'culprit'
-}
-
-// Allows any Azure service (including this Function App) to reach the
-// server - tighten this to a VNet-integrated rule once the Function
-// App's outbound networking is finalized; left broad here because the
-// exact outbound IP range depends on the hosting plan choice below,
-// which this template deliberately leaves open (Consumption vs.
-// Premium is a cost/cold-start tradeoff for the pilot environment to
-// decide, not something to bake in here).
-resource postgresFirewallAllowAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2023-06-01-preview' = {
-  parent: postgres
-  name: 'AllowAzureServices'
-  properties: {
-    startIpAddress: '0.0.0.0'
-    endIpAddress: '0.0.0.0'
   }
 }
 
@@ -273,8 +232,8 @@ resource functionApp 'Microsoft.Web/sites@2023-01-01' = {
     // system-assigned one) - found in review 2026-11-10: without this,
     // the @Microsoft.KeyVault(...) references below default to resolving
     // via a system-assigned identity that doesn't exist here, and would
-    // fail to resolve at runtime, silently leaving CULPRIT_DATABASE_URL/
-    // ANTHROPIC_API_KEY unset.
+    // fail to resolve at runtime, silently leaving ANTHROPIC_API_KEY/
+    // CULPRIT_ENCRYPTION_KEY/CULPRIT_PORTAL_JWT_SECRET unset.
     keyVaultReferenceIdentity: identity.id
     siteConfig: {
       linuxFxVersion: 'DOCKER|${registry.properties.loginServer}/culprit-serverless:${imageTag}'
@@ -307,8 +266,12 @@ resource functionApp 'Microsoft.Web/sites@2023-01-01' = {
           value: '0 0 4 * * *'
         }
         {
-          name: 'CULPRIT_DATABASE_URL'
-          value: '@Microsoft.KeyVault(SecretUri=${databaseUrlSecret.properties.secretUri})'
+          // Managed-identity auth, no account key at rest in app settings -
+          // see culprit/serverless/blob_store.py's own docstring for why
+          // this is tried before CULPRIT_BLOB_STORAGE_CONNECTION_STRING.
+          // Requires the storageBlobDataContributorRole assignment above.
+          name: 'CULPRIT_BLOB_ACCOUNT_URL'
+          value: 'https://${storage.name}.blob.${environment().suffixes.storage}'
         }
         {
           name: 'ANTHROPIC_API_KEY'
@@ -332,11 +295,11 @@ resource functionApp 'Microsoft.Web/sites@2023-01-01' = {
   dependsOn: [
     keyVaultSecretsUserRole
     acrPullRole
+    storageBlobDataContributorRole
   ]
 }
 
 output functionAppName string = functionApp.name
 output functionAppPrincipalId string = identity.properties.principalId
-output postgresFullyQualifiedDomainName string = postgres.properties.fullyQualifiedDomainName
 output keyVaultName string = keyVault.name
 output containerRegistryLoginServer string = registry.properties.loginServer

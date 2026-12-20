@@ -13,11 +13,15 @@ target infrastructure.
   (a per-cluster sub-orchestration for the conditional rule-engine/deep-
   RCA/recollect/advise chain).
 - `activities.py` - the actual work, each activity a thin wrapper calling
-  straight into the existing `culprit/pipeline/`, `culprit/collectors/`,
-  `culprit/db/` code - nothing in those modules changed except one small,
-  behavior-preserving refactor (`pipeline/collection.py::collect_one_machine`
+  straight into the existing `culprit/pipeline/`, `culprit/collectors/`
+  code - nothing in those modules changed except one small, behavior-
+  preserving refactor (`pipeline/collection.py::collect_one_machine`
   extracted from a closure to a top-level function, so both this port and
   the existing Docker deployment call the identical per-machine logic).
+  Persistence/settings go through `blob_repository.py`/`blob_settings.py`
+  (branch `serverless-without-db`, below), NOT `culprit/db/` - that module
+  is the Docker/Compose deployment's own DB-backed layer, untouched and
+  unused here.
 - `serialization.py` - the handful of dict<->Pydantic/dataclass
   (de)serializers Durable Functions' JSON-only activity boundary needs.
 - `Dockerfile` - a custom-container image for the Function App, built from
@@ -120,11 +124,21 @@ of the following has been run for real:
 - **The scheduled timer's cron expression is read from an app setting**
   (`%CULPRIT_SCHEDULE_CRON%`), not the DB - unlike today's Docker
   deployment, where editing the cron on `/culprit/settings` takes effect
-  live. `scope_name`/`window_hours` ARE still read from the DB at fire
-  time (same live-editable behavior as today). Changing the cron
-  expression itself needs an app-setting update + a Function App restart,
-  not a redeploy - a real, if small, behavior difference from today,
-  flagged here rather than glossed over.
+  live. `scope_name`/`window_hours`/whether the schedule is even enabled
+  are now read from env vars too (`CULPRIT_SCHEDULER_ENABLED`,
+  `CULPRIT_SCHEDULE_WINDOW_HOURS`, `CULPRIT_SCHEDULE_SCOPE_NAME` - see
+  `blob_settings.py::load_schedule_settings`), not the DB at all, branch
+  `serverless-without-db`. Changing any of these needs an app-setting
+  update + a Function App restart, not a redeploy - a real, if small,
+  behavior difference from the Docker deployment's live-editable Settings
+  screen, flagged here rather than glossed over. Note `CULPRIT_SCHEDULE_CRON`
+  (controls WHEN the Timer trigger fires) and `CULPRIT_SCHEDULED_CRON`
+  (`cron_expression` on `ScheduleSettingsInput`, read but never actually
+  consulted by `scheduled_cycle_timer`'s own body) are two different env
+  vars with easily-confused names - this is a pre-existing quirk, not
+  introduced by the blob-storage migration; the real trigger timing has
+  always come from the Timer binding's own cron string, never from
+  `cron_expression`.
 
 ## Open decision needed before the frontend is touched
 
@@ -156,12 +170,21 @@ deployment creates an empty registry before any image exists to push.
 Deploy, THEN build/push, THEN the Function App's first successful start
 happens:
 
+**Branch `serverless-without-db` (2026-12-20)**: there is no database and
+no `postgresAdminLogin`/`postgresAdminPassword` parameter any more -
+persistence moved to the Storage Account this template already provisions
+(see `culprit/serverless/blob_repository.py`/`blob_store.py`/
+`blob_settings.py`), and every setting (Azure subscription IDs, tcx-mailer
+credentials, schedule) is a Function App app setting - see
+`config.py` for the full list and `local.settings.json.example` for local
+dev values.
+
 ```bash
 az bicep build --file culprit/infra/main.bicep
 az deployment group what-if -g <resource-group> --template-file culprit/infra/main.bicep \
-  --parameters namePrefix=culprit-<env> postgresAdminLogin=<...> postgresAdminPassword=<...>
+  --parameters namePrefix=culprit-<env>
 az deployment group create -g <resource-group> --template-file culprit/infra/main.bicep \
-  --parameters namePrefix=culprit-<env> postgresAdminLogin=<...> postgresAdminPassword=<...>
+  --parameters namePrefix=culprit-<env>
 
 # The registry now exists but is empty - build and push before the
 # Function App can start successfully:
