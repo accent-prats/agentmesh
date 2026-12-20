@@ -72,6 +72,37 @@ def collect_all(
     window_end: datetime,
     max_workers: int = 8,
 ) -> list[EvidenceBundle]:
+    # Found live 2026-12-20, from real internal team feedback that guest
+    # evidence is "not available/accessible most of the time": guest_linux.py/
+    # guest_windows.py's own comment records that Azure VM Run Command's
+    # one-execution-per-VM limit makes a conflict (409) fire on effectively
+    # every machine a fleet scan touches - already mitigated there with a
+    # bounded 15s-interval retry, which this fan-out's own concurrency must
+    # not work against. `discover_failed_machines` already de-dupes vm_ids
+    # (Resource Graph's own `distinct vmId`), so this should never actually
+    # fire in practice - a defensive, cheap guard against the one concrete,
+    # provable way THIS function could race Run Command against itself on
+    # one VM: two entries in `machines` sharing a vm_id (a caller mistake,
+    # or a future discovery change that stops de-duping). Preserves input
+    # order for the first occurrence of each vm_id, drops the rest.
+    #
+    # This does NOT address every real cause of that 409 - in particular,
+    # two overlapping pipeline RUNS (a scheduled and an ad hoc trigger
+    # close together, or two runs on different processes in the serverless
+    # deployment) can still race the same VM's Run Command from outside
+    # this one function entirely; a true fix for that needs a distributed
+    # lock or a scheduling change, a real infrastructure decision this
+    # change does not make on its own.
+    seen_vm_ids: set[str] = set()
+    deduped_machines: list[MachineIdentity] = []
+    for machine in machines:
+        if machine.vm_id in seen_vm_ids:
+            log.warning("collect_all: dropping duplicate vm_id %s from this run's machine list", machine.vm_id)
+            continue
+        seen_vm_ids.add(machine.vm_id)
+        deduped_machines.append(machine)
+    machines = deduped_machines
+
     bundles: list[EvidenceBundle] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {

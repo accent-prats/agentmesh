@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from culprit.models.evidence import EvidenceBundle, MachineIdentity, OSFamily, PatchOutcome, Source, TimelineEvent
-from culprit.models.rca import split_unverifiable_reason
+from culprit.models.rca import ResultOrigin, split_unverifiable_reason
 from culprit.models.taxonomy import CauseFamily
 from culprit.pipeline.fingerprint import cluster_run
 from culprit.pipeline.rca_agent import _RCA_TOOL_SCHEMA, DeepRCAAgent, _TOOL_NAME
@@ -398,3 +398,194 @@ def test_a_non_strict_providers_model_may_still_omit_the_newly_required_fields()
     assert result.ruled_out[0].candidate == "disk full"
     assert result.ruled_out[0].evidence_refs == []  # RuledOutCause's own default, unaffected by the schema change
     assert result.remediation.immediate_fix[0].expected_result == ""  # RemediationStep's own default
+
+
+# ── Multi-member evidence (2026-12-20) ──────────────────────────────────────
+# Found live from real internal team feedback on an actual sent RCA: a
+# 3-machine cluster whose members had 3 unrelated real root causes got one
+# shared, generic finding - deep RCA only ever reasoned about the
+# representative's own evidence. `diagnose()`'s new `members` parameter is
+# what fixes this; `representative`-only calls (every test above this
+# section) are unaffected, which is the whole point of defaulting it to
+# `[representative]`.
+
+def _other_bundle(name: str, error_code: str = "MaintenanceWindowExceeded", raw_ref: str = "ref-2") -> EvidenceBundle:
+    machine = MachineIdentity(
+        vm_id=f"/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{name}",
+        vm_name=name, resource_group="rg", subscription_id="s", os_family=OSFamily.LINUX,
+    )
+    outcome = PatchOutcome(status="Failed", error_code=error_code)
+    events = [
+        TimelineEvent(
+            ts=datetime.now(timezone.utc), source=Source.AZURE_CONTROL_PLANE, kind="patch_result",
+            summary=f"window exceeded on {name}", detail={}, raw_ref=raw_ref,
+        )
+    ]
+    return EvidenceBundle(run_id="run-1", machine=machine, outcome=outcome, timeline=events, collection_started_at=datetime.now(timezone.utc))
+
+
+def test_single_member_call_renders_no_other_machines_section():
+    """Pins that every test above this point (none of which pass `members`)
+    keeps behaving exactly as before - the multi-member rendering is
+    purely additive."""
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=dict(_VALID_INPUT))])
+    client = FakeAnthropicClient(response)
+    agent = DeepRCAAgent(client=client)
+    bundle = _bundle()
+    agent.diagnose(_cluster(bundle), bundle, near_misses=[], retrieval_context="")
+    prompt = client.messages.last_kwargs["messages"][0]["content"]
+    assert "OTHER MACHINES IN THIS CLUSTER" not in prompt
+
+
+def test_diagnose_renders_every_members_full_evidence_up_to_the_cap():
+    rep = _bundle()
+    other = _other_bundle("vm-2")
+    cluster = cluster_run("run-1", [rep, other])[0]
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=dict(_VALID_INPUT))])
+    client = FakeAnthropicClient(response)
+    agent = DeepRCAAgent(client=client)
+
+    agent.diagnose(cluster, rep, near_misses=[], retrieval_context="", members=[rep, other])
+    prompt = client.messages.last_kwargs["messages"][0]["content"]
+
+    assert "OTHER MACHINES IN THIS CLUSTER (1 total)" in prompt
+    assert "Machine: vm-2" in prompt
+    assert "window exceeded on vm-2" in prompt
+    assert "ref-2" in prompt
+
+
+def test_diagnose_condenses_members_beyond_the_full_evidence_cap():
+    from culprit.pipeline.rca_agent import _MAX_MEMBERS_WITH_FULL_EVIDENCE
+
+    rep = _bundle()
+    others = [_other_bundle(f"vm-{i}", raw_ref=f"ref-{i}") for i in range(2, 2 + _MAX_MEMBERS_WITH_FULL_EVIDENCE + 2)]
+    all_members = [rep, *others]
+    cluster = cluster_run("run-1", all_members)[0]
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=dict(_VALID_INPUT))])
+    client = FakeAnthropicClient(response)
+    agent = DeepRCAAgent(client=client)
+
+    agent.diagnose(cluster, rep, near_misses=[], retrieval_context="", members=all_members)
+    prompt = client.messages.last_kwargs["messages"][0]["content"]
+
+    # The cap counts the representative too, so _MAX_MEMBERS_WITH_FULL_EVIDENCE - 1
+    # of the others get full evidence; the rest get a condensed line only.
+    full_evidence_count = _MAX_MEMBERS_WITH_FULL_EVIDENCE - 1
+    for other in others[:full_evidence_count]:
+        assert f"Machine: {other.machine.vm_name}" in prompt
+    condensed = others[full_evidence_count:]
+    assert len(condensed) > 0
+    for other in condensed:
+        assert f"Machine: {other.machine.vm_name}" not in prompt
+        assert f"- {other.machine.vm_name}: status=Failed error_code=MaintenanceWindowExceeded" in prompt
+
+
+def test_diagnose_accepts_a_citation_from_a_non_representative_member():
+    """Before this fix, citing anything but the representative's own
+    raw_ref would have been flagged as fabricated - now that the model
+    genuinely sees every shown member's evidence, a citation into any of
+    them is legitimate."""
+    rep = _bundle()
+    other = _other_bundle("vm-2", raw_ref="ref-2")
+    cluster = cluster_run("run-1", [rep, other])[0]
+    input_citing_other = dict(_VALID_INPUT)
+    input_citing_other["causal_chain"] = [{"order": 1, "statement": "Shared cause confirmed on vm-2", "evidence_refs": ["ref-2"]}]
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=input_citing_other)])
+    agent = DeepRCAAgent(client=FakeAnthropicClient(response))
+
+    result = agent.diagnose(cluster, rep, members=[rep, other])
+
+    assert result.origin == ResultOrigin.DEEP_RCA  # not downgraded to unresolved
+    assert result.causal_chain[0].evidence_refs == ["ref-2"]
+
+
+def test_diagnose_still_rejects_a_ref_that_exists_in_no_shown_member():
+    rep = _bundle()
+    other = _other_bundle("vm-2", raw_ref="ref-2")
+    cluster = cluster_run("run-1", [rep, other])[0]
+    input_fabricated = dict(_VALID_INPUT)
+    input_fabricated["causal_chain"] = [{"order": 1, "statement": "x", "evidence_refs": ["ref-does-not-exist"]}]
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=input_fabricated)])
+    agent = DeepRCAAgent(client=FakeAnthropicClient(response))
+
+    result = agent.diagnose(cluster, rep, members=[rep, other])
+
+    assert result.cause_family == CauseFamily.UNRESOLVED
+    assert split_unverifiable_reason(result.missing_evidence[0]) is not None
+
+
+def test_cluster_is_uniform_and_non_uniform_note_parse_from_the_tool_call():
+    non_uniform_input = dict(_VALID_INPUT)
+    non_uniform_input["cluster_is_uniform"] = False
+    non_uniform_input["non_uniform_note"] = "vm-2's own evidence shows a distinct agent/extension failure"
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=non_uniform_input)])
+    agent = DeepRCAAgent(client=FakeAnthropicClient(response))
+    bundle = _bundle()
+
+    result = agent.diagnose(_cluster(bundle), bundle)
+
+    assert result.cluster_is_uniform is False
+    assert "distinct agent/extension failure" in result.non_uniform_note
+
+
+def test_cluster_is_uniform_defaults_true_when_the_model_omits_it():
+    """Same non-strict-provider leniency as every other field added to
+    `required` purely for OpenAI's strict mode - see
+    test_a_non_strict_providers_model_may_still_omit_the_newly_required_fields
+    above."""
+    input_without_uniformity_fields = dict(_VALID_INPUT)
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=input_without_uniformity_fields)])
+    agent = DeepRCAAgent(client=FakeAnthropicClient(response))
+    bundle = _bundle()
+
+    result = agent.diagnose(_cluster(bundle), bundle)
+
+    assert result.cluster_is_uniform is True
+    assert result.non_uniform_note == ""
+
+
+# ── Network/repository confidence guardrail (2026-12-20, proposal P3) ───────
+
+def test_network_path_cause_with_no_guest_corroboration_is_capped():
+    """The exact real-world scenario the fix was found from: a cluster
+    titled 'Update source unreachable' whose only cited evidence was the
+    control-plane error code, with no guest-level (DNS/connectivity)
+    corroboration at all - must not be reported at high confidence."""
+    network_input = dict(_VALID_INPUT)
+    network_input["cause_family"] = "network_path"
+    network_input["confidence"] = 0.9
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=network_input)])
+    agent = DeepRCAAgent(client=FakeAnthropicClient(response))
+    bundle = _bundle()  # _bundle()'s one event is AZURE_CONTROL_PLANE only
+
+    result = agent.diagnose(_cluster(bundle), bundle)
+
+    assert result.confidence <= 0.6
+
+
+def test_network_path_cause_with_guest_corroboration_is_not_capped_for_that_reason():
+    """A genuine guest-side DNS/connectivity finding backing the same
+    network_path conclusion must not trip this specific check (the
+    low_diversity check may still apply independently if it's the only
+    source, which is exactly what this test avoids by citing both)."""
+    machine = MachineIdentity(
+        vm_id="/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-1",
+        vm_name="vm-1", resource_group="rg", subscription_id="s", os_family=OSFamily.LINUX,
+    )
+    outcome = PatchOutcome(status="Failed", error_code="0x8024401c")
+    events = [
+        TimelineEvent(ts=datetime.now(timezone.utc), source=Source.AZURE_CONTROL_PLANE, kind="patch_result", summary="source unreachable", detail={}, raw_ref="ref-1"),
+        TimelineEvent(ts=datetime.now(timezone.utc), source=Source.GUEST_LINUX, kind="dns_check", summary="DNS resolution failed for update endpoint", detail={}, raw_ref="ref-2"),
+    ]
+    bundle = EvidenceBundle(run_id="run-1", machine=machine, outcome=outcome, timeline=events, collection_started_at=datetime.now(timezone.utc))
+
+    network_input = dict(_VALID_INPUT)
+    network_input["cause_family"] = "network_path"
+    network_input["confidence"] = 0.9
+    network_input["causal_chain"] = [{"order": 1, "statement": "DNS resolution to the update endpoint failed", "evidence_refs": ["ref-1", "ref-2"]}]
+    response = FakeResponse(content=[FakeBlock(type="tool_use", name=_TOOL_NAME, input=network_input)])
+    agent = DeepRCAAgent(client=FakeAnthropicClient(response))
+
+    result = agent.diagnose(_cluster(bundle), bundle)
+
+    assert result.confidence == 0.9

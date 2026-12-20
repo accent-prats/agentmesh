@@ -38,7 +38,16 @@ class ScriptedRCAAgent:
         representative: EvidenceBundle,
         near_misses: list[str] | None = None,
         retrieval_context: str = "",
+        members: list[EvidenceBundle] | None = None,
     ) -> RCAResult:
+        # `members` (every cluster member's own evidence, added 2026-12-20 -
+        # see pipeline/rca_agent.py::DeepRCAAgent.diagnose) is accepted but
+        # unused here - this is a fixed, scripted demo stand-in, not a real
+        # reasoning engine, so it has nothing to gain from seeing more than
+        # one machine's evidence. Accepting the parameter just keeps this
+        # class's interface uniform with DeepRCAAgent's, which the
+        # orchestrator calls positionally-compatibly regardless of which
+        # agent is configured.
         error = (representative.outcome.error_code or "").lower()
         if error == "maintenancewindowexceeded":
             return self._window_exhaustion(cluster, representative)

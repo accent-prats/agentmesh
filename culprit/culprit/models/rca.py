@@ -146,6 +146,17 @@ class RCAResult(BaseModel):
         description="What the agent still needs to raise confidence - a non-empty list here "
         "is a request to re-dispatch the collector, not a shrug.",
     )
+    # Added 2026-12-20, from real internal team feedback: a cluster of 3
+    # machines that failed for 3 unrelated reasons got one shared, generic
+    # finding, because deep RCA only ever reasoned about one representative
+    # machine's evidence. Defaults to True so every pre-existing
+    # RCAResult (persisted before this field existed, or produced by the
+    # rule engine, which never reasons about more than one machine's
+    # evidence at a time anyway) is unaffected - this only ever matters
+    # for a fresh deep_rca result over a multi-machine cluster. See
+    # pipeline/orchestrator.py for what happens when this is False.
+    cluster_is_uniform: bool = True
+    non_uniform_note: str = ""
     remediation: RemediationPlaybook | None = None
 
     @model_validator(mode="after")

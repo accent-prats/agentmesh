@@ -13,7 +13,7 @@ import re
 from collections import defaultdict
 
 from culprit.models.cluster import Cluster, ClusterMember, Fingerprint
-from culprit.models.evidence import EvidenceBundle, OSFamily, Source
+from culprit.models.evidence import EvidenceBundle, OSFamily
 
 # Normalizes vendor/OS-specific error strings down to a small stable
 # vocabulary. Extend this table as new error shapes are seen in Phase 0 -
@@ -125,11 +125,36 @@ def build_fingerprint(bundle: EvidenceBundle) -> Fingerprint:
     )
 
 
+# Worst-status-wins ordering for _extension_state below - an "error"
+# anywhere in a machine's extension findings outranks a "warning", which
+# outranks "transitioning", which outranks a clean "success". "unknown"
+# (a finding with no status at all) sorts lowest, since it's an absence
+# of signal, not a reported problem - see _extension_state's own docstring.
+_EXTENSION_STATUS_SEVERITY = {"error": 3, "warning": 2, "transitioning": 1, "success": 0}
+
+
 def _extension_state(bundle: EvidenceBundle) -> str:
-    for ev in bundle.events_from(Source.AZURE_CONTROL_PLANE):
-        if ev.kind == "extension_provisioning" and ev.detail.get("state"):
-            return str(ev.detail["state"])
-    return "unknown"
+    """The guest-reported patch extension's own account of success/error/
+    warning for this run (collectors/patch_extension_status.py), not an
+    AZURE_CONTROL_PLANE 'extension_provisioning' event.
+
+    Found live 2026-12-20, from real internal team feedback on an actual
+    sent RCA ("3 machines - Update source unreachable", where one machine
+    had turned out to be a genuine VM-agent/extension problem, unrelated to
+    the other two): this field always returned "unknown" - no collector in
+    this codebase has ever emitted an AZURE_CONTROL_PLANE event with
+    kind == "extension_provisioning". The one real place extension status
+    IS actually collected is `patch_extension_status.py`'s own structured
+    findings (surfaced on `EvidenceBundle.patch_extension_status`, not the
+    generic `timeline`) - that code existed and worked the whole time, this
+    function just never read it. Contributed zero discriminating power to
+    the fingerprint, in exactly the dimension that would have separated the
+    VM-agent-issue machine from the other two in that real cluster."""
+    findings = bundle.patch_extension_status
+    if not findings:
+        return "unknown"
+    worst = max(findings, key=lambda f: _EXTENSION_STATUS_SEVERITY.get(f.get("status"), -1))
+    return str(worst.get("status") or "unknown")
 
 
 def fingerprint_id(fp: Fingerprint) -> str:

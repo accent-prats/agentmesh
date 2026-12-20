@@ -73,8 +73,17 @@ class Pipeline:
             with self.session_factory() as session:
                 repository.save_run(session, patch_run, stage=RunStage.STARTED)
 
-                clusters = cluster_run(patch_run.run_id, failed_bundles)
-                for cluster in clusters:
+                initial_clusters = cluster_run(patch_run.run_id, failed_bundles)
+                # Saved up front, before any diagnosis is attempted - found
+                # in review 2026-09-27 (RunStage.FAILED's own fix): a crash
+                # partway through diagnosis must not lose the clustering
+                # work that already completed, so every initially-computed
+                # cluster is persisted here regardless of which one (if
+                # any) diagnosis later crashes on. A cluster later split
+                # out by the non-uniform-cluster path below is saved again
+                # (an idempotent upsert, see save_cluster) right before its
+                # own diagnosis, same protection extended to it.
+                for cluster in initial_clusters:
                     repository.save_cluster(session, cluster)
                 repository.update_run_stage(session, patch_run.run_id, RunStage.CLUSTERED)
 
@@ -82,18 +91,45 @@ class Pipeline:
                 history = repository.historical_cluster_keys(session, patch_run.run_id)
 
                 diagnosed: list[DiagnosedCluster] = []
-                for cluster in clusters:
-                    representative = bundle_by_vm[cluster.representative_vm_id]
-                    result, representative = self._diagnose_one(cluster, representative)
-                    # A recollection pass (see _diagnose_one) only ever targets the
-                    # cluster's representative machine - update the shared dict so
-                    # both the persisted outcome below and anything else reading it
-                    # this run see the augmented bundle, not the pre-recollection one.
-                    bundle_by_vm[cluster.representative_vm_id] = representative
+                # A plain work queue, not a single up-front pass over
+                # `initial_clusters` - found live 2026-12-20, from real
+                # internal team feedback: a cluster whose deep RCA result
+                # comes back `cluster_is_uniform=False` (its members' own
+                # evidence told genuinely different stories, even though
+                # they shared one deterministic fingerprint) gets force-
+                # split into one singleton Cluster per member and pushed
+                # back onto this same queue for its own focused
+                # re-diagnosis, rather than ever emitting one shared,
+                # generic finding across machines that don't actually
+                # agree. A singleton can never split further (guarded
+                # below), so this always terminates, bounded by the total
+                # number of failed machines in the run - the same bound an
+                # ungated "always diagnose every machine separately"
+                # design would always pay, just only actually paid when a
+                # cluster turns out to need it.
+                pending: list[Cluster] = list(initial_clusters)
+                while pending:
+                    cluster = pending.pop(0)
+                    repository.save_cluster(session, cluster)
+                    members_bundles = [bundle_by_vm[m.vm_id] for m in cluster.members]
+
+                    result, members_bundles = self._diagnose_one(cluster, members_bundles)
+                    for bundle in members_bundles:
+                        bundle_by_vm[bundle.machine.vm_id] = bundle
+
+                    if not result.cluster_is_uniform and cluster.size > 1:
+                        log.info(
+                            "Cluster %s flagged non-uniform by deep RCA (%s) - splitting into "
+                            "%d singleton clusters for individual re-diagnosis",
+                            cluster.cluster_id, result.non_uniform_note, cluster.size,
+                        )
+                        for bundle in members_bundles:
+                            pending.extend(cluster_run(patch_run.run_id, [bundle]))
+                        continue
+
                     result, recurrence = advise(result, cluster.cluster_key, history)
                     repository.save_rca_result(session, result, consecutive_cycles=recurrence.consecutive_cycles)
-                    member_bundles = [bundle_by_vm[m.vm_id] for m in cluster.members]
-                    repository.save_machine_outcomes(session, patch_run.run_id, cluster.cluster_key, member_bundles)
+                    repository.save_machine_outcomes(session, patch_run.run_id, cluster.cluster_key, members_bundles)
                     diagnosed.append(DiagnosedCluster(cluster=cluster, result=result, recurrence=recurrence))
 
                 repository.update_run_stage(session, patch_run.run_id, RunStage.DIAGNOSED)
@@ -121,17 +157,32 @@ class Pipeline:
 
         return PipelineOutput(run=patch_run, diagnosed=diagnosed)
 
-    def _diagnose_one(self, cluster: Cluster, representative: EvidenceBundle) -> tuple[RCAResult, EvidenceBundle]:
-        """Returns the RCAResult AND the representative's bundle, which a
-        recollection pass below may have augmented - the caller (run())
-        must persist THIS returned bundle, not the one it passed in, or a
-        recollection pass's real findings never reach save_machine_
-        outcomes() (found 2026-10-19 from a real production run - see
-        normalize.py::merge_recollection's own docstring for the full
-        story)."""
+    def _diagnose_one(self, cluster: Cluster, members_bundles: list[EvidenceBundle]) -> tuple[RCAResult, list[EvidenceBundle]]:
+        """`members_bundles` is every one of this cluster's members' own
+        EvidenceBundle, in the same order as `cluster.members` (so index 0
+        is always the representative, by construction - see
+        pipeline/fingerprint.py::cluster_run). Returns the RCAResult AND
+        the (possibly recollection-augmented) members_bundles list - the
+        caller (run()) must persist THESE returned bundles, not the ones it
+        passed in, or a recollection pass's real findings never reach
+        save_machine_outcomes() (found 2026-10-19 from a real production
+        run - see normalize.py::merge_recollection's own docstring for the
+        full story).
+
+        Found live 2026-12-20, from real internal team feedback: deep RCA
+        used to only ever see the representative's own evidence - every
+        other cluster member's evidence (and therefore recollection too)
+        was invisible to it, which is exactly why a 3-machine cluster with
+        3 real, different causes got one shared, generic finding. Deep RCA
+        (not the rule engine, which stays deterministic and cheap, exactly
+        as designed) now sees every member shown in the prompt (see
+        pipeline/rca_agent.py::_MAX_MEMBERS_WITH_FULL_EVIDENCE for the
+        cost-bounding cap), and a recollection pass now re-dispatches for
+        every one of them, not just the representative."""
+        representative = members_bundles[0]
         rule_result = evaluate_rules(cluster, representative)
         if rule_result is not None:
-            return rule_result, representative
+            return rule_result, members_bundles
 
         if self.rca_agent is None:
             from culprit.models.rca import ResultOrigin
@@ -145,21 +196,30 @@ class Pipeline:
                 causal_chain=[],
                 confidence=0.0,
                 missing_evidence=["Deep RCA agent not configured for this pipeline run"],
-            ), representative
+            ), members_bundles
 
         near_misses = _describe_near_misses(cluster, representative)
         query = f"{cluster.fingerprint.error_code_normalized} {cluster.fingerprint.failing_target} {cluster.fingerprint.os_family.value}"
         retrieval_context = self.retrieval_store.render_context(query) if self.retrieval_store else ""
 
-        result = self.rca_agent.diagnose(cluster, representative, near_misses, retrieval_context)
+        result = self.rca_agent.diagnose(cluster, representative, near_misses, retrieval_context, members=members_bundles)
 
         if result.missing_evidence and self.recollect_fn is not None:
-            new_results = self.recollect_fn(representative, result.missing_evidence)
-            if new_results:
-                representative = merge_recollection(representative, new_results)
-                result = self.rca_agent.diagnose(cluster, representative, near_misses, retrieval_context)
+            augmented: list[EvidenceBundle] = []
+            anything_new = False
+            for bundle in members_bundles:
+                new_results = self.recollect_fn(bundle, result.missing_evidence)
+                if new_results:
+                    augmented.append(merge_recollection(bundle, new_results))
+                    anything_new = True
+                else:
+                    augmented.append(bundle)
+            if anything_new:
+                members_bundles = augmented
+                representative = members_bundles[0]
+                result = self.rca_agent.diagnose(cluster, representative, near_misses, retrieval_context, members=members_bundles)
 
-        return result, representative
+        return result, members_bundles
 
 
 def _describe_near_misses(cluster: Cluster, representative: EvidenceBundle) -> list[str]:

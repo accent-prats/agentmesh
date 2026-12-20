@@ -200,6 +200,8 @@
         <span class="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-gray-50 text-gray-600 border border-gray-200">{{ '%.0f' % (conf * 100) }}% confidence</span>
         {% if entry.recurrence_badge %}
           <span class="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-red-50 text-red-600 border border-red-200">{{ entry.recurrence_badge }}</span>
+        {% elif entry.first_occurrence_note %}
+          <span class="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200" title="{{ entry.first_occurrence_note }}">First time seen</span>
         {% endif %}
       </div>
       <h3 class="font-semibold text-gray-900 text-base leading-snug">{{ entry.result.title }}</h3>

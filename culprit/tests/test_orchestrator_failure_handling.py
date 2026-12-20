@@ -15,7 +15,7 @@ class ExplodingRCAAgent:
     """Raises on the first diagnose() call - simulates a Claude API error,
     a rate limit, or any other mid-run failure in the deep-RCA path."""
 
-    def diagnose(self, cluster, representative, near_misses=None, retrieval_context=""):
+    def diagnose(self, cluster, representative, near_misses=None, retrieval_context="", members=None):
         raise RuntimeError("simulated Anthropic API failure")
 
 

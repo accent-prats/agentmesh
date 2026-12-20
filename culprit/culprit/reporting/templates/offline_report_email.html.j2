@@ -46,6 +46,10 @@
     Run {{ report.run.run_id }} ({{ report.run.trigger_mode.value.replace('_', ' ')|title }}) &middot;
     window {{ report.run.started_at | localtime }}{% if report.run.ended_at %} &ndash; {{ report.run.ended_at | localtime }}{% endif %}
   </p>
+  <p class="meta">
+    Full evidence timeline for any machine named below: open PatchInsight &rarr; Runs &rarr; {{ report.run.run_id }}
+    &rarr; Machines &rarr; the machine's own name.
+  </p>
 </div>
 
 <div class="stats">
@@ -71,6 +75,9 @@
     {% if entry.recurrence_badge %}<span class="badge">&nbsp;{{ entry.recurrence_badge }}</span>{% endif %}
   </p>
   <p class="facts">Confidence {{ '%.0f'|format(entry.result.confidence * 100) }}% &middot; {{ entry.result.cause_family.value }}</p>
+  {% if entry.first_occurrence_note %}
+  <p class="facts" style="color:#2563eb;">{{ entry.first_occurrence_note }}</p>
+  {% endif %}
 
   {% if entry.result.causal_chain %}
   <h4>Root cause</h4>
